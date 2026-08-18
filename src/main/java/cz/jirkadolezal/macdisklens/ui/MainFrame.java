@@ -60,7 +60,7 @@ public final class MainFrame extends JFrame {
             new JSpinner(new SpinnerNumberModel(2, 1, 6, 1));
 
     private final JCheckBox adminMode =
-            new JCheckBox("Skenovat jako správce");
+            new JCheckBox("Skenovat jako správce", true);
     private final JCheckBox requireFullDiskAccess =
             new JCheckBox("Vyžadovat Full Disk Access", true);
 
