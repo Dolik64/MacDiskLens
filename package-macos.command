@@ -28,7 +28,7 @@ jar --create \
 jpackage \
   --type app-image \
   --name MacDiskLens \
-  --app-version 0.1.0 \
+  --app-version 0.2.0 \
   --vendor "Jirka Dolezal" \
   --input "$INPUT_DIR" \
   --main-jar MacDiskLens.jar \

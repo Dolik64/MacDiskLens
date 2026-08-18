@@ -1,13 +1,19 @@
 package cz.jirkadolezal.macdisklens.service;
 
 import cz.jirkadolezal.macdisklens.model.DiskStats;
+import cz.jirkadolezal.macdisklens.model.FullDiskAccessCheck;
 
 import javax.xml.parsers.DocumentBuilderFactory;
 import java.awt.Desktop;
 import java.io.ByteArrayInputStream;
 import java.io.IOException;
+import java.nio.file.AccessDeniedException;
+import java.nio.file.DirectoryIteratorException;
+import java.nio.file.DirectoryStream;
 import java.nio.charset.StandardCharsets;
 import java.nio.file.Files;
+import java.nio.file.FileSystemException;
+import java.nio.file.NoSuchFileException;
 import java.nio.file.Path;
 import java.time.Duration;
 import java.util.HashMap;
@@ -61,6 +67,58 @@ public final class MacSystemService {
         return report.toString();
     }
 
+    /**
+     * macOS intentionally exposes no public API that tells an app whether its Full Disk Access
+     * switch is enabled. The reliable practical check is an actual read of data protected by TCC.
+     */
+    public FullDiskAccessCheck checkFullDiskAccess() {
+        if (!isMac()) {
+            return new FullDiskAccessCheck(FullDiskAccessCheck.Status.NOT_MACOS, List.of(),
+                    List.of("Kontrolu Full Disk Access lze provést pouze v macOS."));
+        }
+
+        Path home = Path.of(System.getProperty("user.home", ""));
+        List<Path> protectedDirectories = List.of(
+                home.resolve("Library/Safari"),
+                home.resolve("Library/Messages"),
+                home.resolve("Library/Mail"),
+                home.resolve("Library/Application Support/com.apple.TCC")
+        );
+        List<Path> accessible = new java.util.ArrayList<>();
+        List<String> failures = new java.util.ArrayList<>();
+        int missing = 0;
+
+        for (Path directory : protectedDirectories) {
+            try (DirectoryStream<Path> stream = Files.newDirectoryStream(directory)) {
+                // Force the filesystem request now; merely constructing a Path proves nothing.
+                stream.iterator().hasNext();
+                accessible.add(directory);
+            } catch (NoSuchFileException exception) {
+                missing++;
+            } catch (AccessDeniedException exception) {
+                failures.add(directory + ": přístup odepřen");
+            } catch (FileSystemException exception) {
+                String reason = exception.getReason();
+                failures.add(directory + ": " + (reason == null ? exception.getMessage() : reason));
+            } catch (DirectoryIteratorException exception) {
+                Throwable cause = exception.getCause();
+                failures.add(directory + ": " + (cause == null ? exception.getMessage() : cause.getMessage()));
+            } catch (IOException | SecurityException exception) {
+                failures.add(directory + ": " + exception.getMessage());
+            }
+        }
+
+        if (!failures.isEmpty()) {
+            return new FullDiskAccessCheck(FullDiskAccessCheck.Status.DENIED, accessible, failures);
+        }
+        if (!accessible.isEmpty()) {
+            return new FullDiskAccessCheck(FullDiskAccessCheck.Status.GRANTED, accessible, List.of());
+        }
+        return new FullDiskAccessCheck(FullDiskAccessCheck.Status.UNVERIFIABLE, List.of(),
+                List.of("Na tomto účtu nebyla nalezena žádná z " + missing
+                        + " kontrolních složek Safari, Zpráv, Mailu nebo TCC."));
+    }
+
     public void openInFinder(Path path) throws IOException {
         if (isMac()) {
             new ProcessBuilder("/usr/bin/open", "-R", path.toString()).start();
@@ -98,7 +156,8 @@ public final class MacSystemService {
         }
     }
 
-    private CommandOutput run(List<String> command, Duration timeout) throws IOException, InterruptedException {
+    private CommandOutput run(List<String> command, Duration timeout)
+            throws IOException, InterruptedException {
         Path stdout = Files.createTempFile("macdisklens-command-", ".out");
         Path stderr = Files.createTempFile("macdisklens-command-", ".err");
         try {
@@ -110,9 +169,11 @@ public final class MacSystemService {
                 process.destroyForcibly();
                 throw new IOException("Příkaz překročil časový limit.");
             }
-            return new CommandOutput(process.exitValue(),
+            return new CommandOutput(
+                    process.exitValue(),
                     Files.readString(stdout, StandardCharsets.UTF_8),
-                    Files.readString(stderr, StandardCharsets.UTF_8));
+                    Files.readString(stderr, StandardCharsets.UTF_8)
+            );
         } finally {
             Files.deleteIfExists(stdout);
             Files.deleteIfExists(stderr);
@@ -124,8 +185,11 @@ public final class MacSystemService {
         factory.setFeature("http://apache.org/xml/features/disallow-doctype-decl", true);
         factory.setFeature("http://xml.org/sax/features/external-general-entities", false);
         factory.setFeature("http://xml.org/sax/features/external-parameter-entities", false);
+
         var document = factory.newDocumentBuilder().parse(
-                new ByteArrayInputStream(xml.getBytes(StandardCharsets.UTF_8)));
+                new ByteArrayInputStream(xml.getBytes(StandardCharsets.UTF_8))
+        );
+
         NodeList dictionaries = document.getElementsByTagName("dict");
         Map<String, String> values = new HashMap<>();
         if (dictionaries.getLength() == 0) {
