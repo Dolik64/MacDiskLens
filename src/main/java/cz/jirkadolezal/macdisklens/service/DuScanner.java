@@ -16,6 +16,7 @@ import java.util.List;
 import java.util.Map;
 import java.util.concurrent.CancellationException;
 import java.util.concurrent.TimeUnit;
+import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.concurrent.atomic.AtomicReference;
 import java.util.function.BooleanSupplier;
 
@@ -26,6 +27,16 @@ public final class DuScanner {
 
     public ScanResult scan(Path requestedPath, int requestedDepth, boolean administratorMode,
                            BooleanSupplier cancelled) throws IOException, InterruptedException {
+        return scan(requestedPath, requestedDepth, administratorMode, cancelled, () -> { });
+    }
+
+    /**
+     * @param onAuthorized called once, from the scanning thread, when administrator verification
+     *                     has succeeded and the disk is being read; never called in normal mode
+     */
+    public ScanResult scan(Path requestedPath, int requestedDepth, boolean administratorMode,
+                           BooleanSupplier cancelled, Runnable onAuthorized)
+            throws IOException, InterruptedException {
         Path root = requestedPath.toAbsolutePath().normalize();
         int depth = Math.max(1, Math.min(6, requestedDepth));
 
@@ -38,7 +49,7 @@ public final class DuScanner {
 
         Instant started = Instant.now();
         RawScan raw = administratorMode
-                ? runAsAdministrator(root, depth, cancelled)
+                ? runAsAdministrator(root, depth, cancelled, onAuthorized)
                 : runNormally(root, depth, cancelled);
 
         return buildResult(root, raw, Duration.between(started, Instant.now()), administratorMode);
@@ -78,13 +89,17 @@ public final class DuScanner {
         }
     }
 
-    private RawScan runAsAdministrator(Path root, int depth, BooleanSupplier cancelled)
+    private RawScan runAsAdministrator(Path root, int depth, BooleanSupplier cancelled,
+                                       Runnable onAuthorized)
             throws IOException, InterruptedException {
         Path stdout = Files.createTempFile("macdisklens-admin-du-", ".out");
         Path stderr = Files.createTempFile("macdisklens-admin-du-", ".err");
         Path status = Files.createTempFile("macdisklens-admin-du-", ".status");
         try {
-            String shellCommand = shellQuote(DU)
+            // The command only starts after authorization, so its first write signals success.
+            // The exit code overwrites the marker once du has finished.
+            String shellCommand = "/usr/bin/printf started > " + shellQuote(status.toString())
+                    + "; " + shellQuote(DU)
                     + " -k -x -d " + depth + " " + shellQuote(root.toString())
                     + " > " + shellQuote(stdout.toString())
                     + " 2> " + shellQuote(stderr.toString())
@@ -101,7 +116,14 @@ public final class DuScanner {
                 builder.redirectError(authErr.toFile());
                 Process process = builder.start();
                 activeProcess.set(process);
-                int authExit = waitFor(process, cancelled);
+                AtomicBoolean authorized = new AtomicBoolean();
+                int authExit = waitFor(process, () -> {
+                    if (!authorized.get() && status.toFile().length() > 0) {
+                        authorized.set(true);
+                        onAuthorized.run();
+                    }
+                    return cancelled.getAsBoolean();
+                });
                 if (authExit != 0) {
                     String message = Files.readString(authErr, StandardCharsets.UTF_8).trim();
                     throw new IOException(message.isBlank()

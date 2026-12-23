@@ -30,6 +30,7 @@ import javax.swing.SpinnerNumberModel;
 import javax.swing.SwingConstants;
 import javax.swing.SwingUtilities;
 import javax.swing.SwingWorker;
+import javax.swing.Timer;
 import javax.swing.event.ListSelectionEvent;
 import javax.swing.tree.DefaultMutableTreeNode;
 import javax.swing.tree.DefaultTreeCellRenderer;
@@ -100,6 +101,7 @@ public final class MainFrame extends JFrame {
     private DiskStats currentStats = DiskStats.unavailable();
     private ScanNode selectedNode;
     private SwingWorker<ScanBundle, Void> worker;
+    private Timer scanTimer;
 
     public MainFrame(
             DuScanner scanner,
@@ -421,8 +423,12 @@ public final class MainFrame extends JFrame {
                 true,
                 asAdmin
                         ? "Čekám na administrátorské ověření…"
-                        : "Skenuji disk…"
+                        : null
         );
+
+        if (!asAdmin) {
+            showScanProgress("Skenuji disk…");
+        }
 
         worker = new SwingWorker<>() {
             @Override
@@ -432,7 +438,15 @@ public final class MainFrame extends JFrame {
                         path,
                         depth,
                         asAdmin,
-                        this::isCancelled
+                        this::isCancelled,
+                        () -> SwingUtilities.invokeLater(() -> {
+                            if (!isDone()) {
+                                showScanProgress(
+                                        "✓ Ověření proběhlo úspěšně, "
+                                                + "skenuji disk…"
+                                );
+                            }
+                        })
                 );
                 DiskStats stats =
                         systemService.readDiskStats(path);
@@ -441,6 +455,7 @@ public final class MainFrame extends JFrame {
 
             @Override
             protected void done() {
+                stopScanProgress();
                 try {
                     ScanBundle bundle = get();
                     showResult(
@@ -472,6 +487,31 @@ public final class MainFrame extends JFrame {
         };
 
         worker.execute();
+    }
+
+    private void showScanProgress(String message) {
+        stopScanProgress();
+
+        long startedAt = System.nanoTime();
+        Runnable update = () -> statusLabel.setText(
+                message
+                        + " ("
+                        + formatDuration(Duration.ofNanos(
+                        System.nanoTime() - startedAt
+                ))
+                        + ")"
+        );
+
+        update.run();
+        scanTimer = new Timer(1000, event -> update.run());
+        scanTimer.start();
+    }
+
+    private void stopScanProgress() {
+        if (scanTimer != null) {
+            scanTimer.stop();
+            scanTimer = null;
+        }
     }
 
     private void showResult(
