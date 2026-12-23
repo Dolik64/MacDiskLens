@@ -30,13 +30,16 @@ public final class MacSystemService {
 
     public DiskStats readDiskStats(Path path) {
         try {
-            CommandOutput output = run(List.of("/usr/sbin/diskutil", "info", "-plist", path.toString()),
+            // diskutil rejects ordinary folders, so ask about the device of the volume they are on.
+            String device = Files.getFileStore(path).name();
+            CommandOutput output = run(List.of("/usr/sbin/diskutil", "info", "-plist", device),
                     COMMAND_TIMEOUT);
             if (output.exitCode() == 0) {
                 Map<String, String> values = parsePlistDictionary(output.stdout());
-                long total = firstLong(values, "VolumeTotalSpace", "ContainerTotalSpace");
-                long free = firstLong(values, "VolumeFreeSpace", "ContainerFreeSpace");
-                long used = firstLong(values, "VolumeUsedSpace");
+                long total = firstLong(values, "TotalSize", "Size");
+                long free = firstLong(values, "APFSContainerFree", "FreeSpace");
+                // APFS volumes share free space, so total - free would also count the other volumes.
+                long used = firstLong(values, "CapacityInUse");
                 if (used < 0 && total >= 0 && free >= 0) {
                     used = total - free;
                 }
@@ -182,7 +185,8 @@ public final class MacSystemService {
 
     private Map<String, String> parsePlistDictionary(String xml) throws Exception {
         DocumentBuilderFactory factory = DocumentBuilderFactory.newInstance();
-        factory.setFeature("http://apache.org/xml/features/disallow-doctype-decl", true);
+        // Apple plists always declare a DOCTYPE; accept it, but never load the external DTD.
+        factory.setFeature("http://apache.org/xml/features/nonvalidating/load-external-dtd", false);
         factory.setFeature("http://xml.org/sax/features/external-general-entities", false);
         factory.setFeature("http://xml.org/sax/features/external-parameter-entities", false);
 
