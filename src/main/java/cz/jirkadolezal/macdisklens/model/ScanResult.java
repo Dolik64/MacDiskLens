@@ -10,10 +10,12 @@ public record ScanResult(
         List<String> issues,
         Duration duration,
         boolean administratorMode,
-        int exitCode
+        int exitCode,
+        List<LargeFile> largeFiles
 ) {
     public ScanResult {
         issues = List.copyOf(issues);
+        largeFiles = List.copyOf(largeFiles);
     }
 
     public boolean complete() {

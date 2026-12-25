@@ -1,5 +1,6 @@
 package cz.jirkadolezal.macdisklens.util;
 
+import cz.jirkadolezal.macdisklens.model.LargeFile;
 import cz.jirkadolezal.macdisklens.model.ScanNode;
 import cz.jirkadolezal.macdisklens.model.ScanResult;
 
@@ -32,6 +33,18 @@ public final class ReportExporter {
             writer.write("\npermission_or_scan_issues\n");
             for (String issue : result.issues()) {
                 writer.write(csv(issue));
+                writer.write('\n');
+            }
+
+            writer.write("\nlargest_files\npath,size_bytes,size_human,modified\n");
+            for (LargeFile file : result.largeFiles()) {
+                writer.write(csv(file.path().toString()));
+                writer.write(',');
+                writer.write(Long.toString(file.sizeBytes()));
+                writer.write(',');
+                writer.write(csv(ByteFormat.human(file.sizeBytes())));
+                writer.write(',');
+                writer.write(file.modified().toString());
                 writer.write('\n');
             }
         }

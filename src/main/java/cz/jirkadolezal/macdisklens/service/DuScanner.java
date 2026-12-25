@@ -1,5 +1,6 @@
 package cz.jirkadolezal.macdisklens.service;
 
+import cz.jirkadolezal.macdisklens.model.LargeFile;
 import cz.jirkadolezal.macdisklens.model.ScanNode;
 import cz.jirkadolezal.macdisklens.model.ScanResult;
 
@@ -19,11 +20,22 @@ import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.concurrent.atomic.AtomicReference;
 import java.util.function.BooleanSupplier;
+import java.util.stream.Collectors;
+import java.util.stream.Stream;
 
 public final class DuScanner {
     private static final String DU = "/usr/bin/du";
     private static final String OSASCRIPT = "/usr/bin/osascript";
+    private static final String FIND = "/usr/bin/find";
+    private static final String STAT = "/usr/bin/stat";
+    private static final long STAT_BLOCK_BYTES = 512L;
+
+    /** Smaller files are not listed individually. */
+    public static final long LARGE_FILE_MIN_BYTES = 10_000_000L;
+    public static final int LARGE_FILE_LIMIT = 500;
+
     private final AtomicReference<Process> activeProcess = new AtomicReference<>();
+    private final AtomicReference<Process> activeFileSearch = new AtomicReference<>();
 
     public ScanResult scan(Path requestedPath, int requestedDepth, boolean administratorMode,
                            BooleanSupplier cancelled) throws IOException, InterruptedException {
@@ -56,7 +68,11 @@ public final class DuScanner {
     }
 
     public void cancel() {
-        Process process = activeProcess.getAndSet(null);
+        stop(activeFileSearch.getAndSet(null));
+        stop(activeProcess.getAndSet(null));
+    }
+
+    private void stop(Process process) {
         if (process != null && process.isAlive()) {
             process.destroy();
             try {
@@ -73,7 +89,16 @@ public final class DuScanner {
             throws IOException, InterruptedException {
         Path stdout = Files.createTempFile("macdisklens-du-", ".out");
         Path stderr = Files.createTempFile("macdisklens-du-", ".err");
+        Path files = Files.createTempFile("macdisklens-files-", ".out");
+        Process fileSearch = null;
         try {
+            // Runs alongside du. du already reports unreadable places, so errors are not repeated.
+            ProcessBuilder fileBuilder = new ProcessBuilder(largeFileCommand(root));
+            fileBuilder.redirectOutput(files.toFile());
+            fileBuilder.redirectError(ProcessBuilder.Redirect.DISCARD);
+            fileSearch = fileBuilder.start();
+            activeFileSearch.set(fileSearch);
+
             ProcessBuilder builder = new ProcessBuilder(
                     DU, "-k", "-x", "-d", Integer.toString(depth), root.toString());
             builder.redirectOutput(stdout.toFile());
@@ -81,11 +106,18 @@ public final class DuScanner {
             Process process = builder.start();
             activeProcess.set(process);
             int exitCode = waitFor(process, cancelled);
-            return new RawScan(Files.readAllLines(stdout), Files.readAllLines(stderr), exitCode);
+            waitFor(fileSearch, cancelled);
+            return new RawScan(Files.readAllLines(stdout), Files.readAllLines(stderr), exitCode,
+                    readLargeFiles(files));
         } finally {
+            if (fileSearch != null) {
+                fileSearch.destroy();
+            }
+            activeFileSearch.set(null);
             activeProcess.set(null);
             Files.deleteIfExists(stdout);
             Files.deleteIfExists(stderr);
+            Files.deleteIfExists(files);
         }
     }
 
@@ -95,15 +127,21 @@ public final class DuScanner {
         Path stdout = Files.createTempFile("macdisklens-admin-du-", ".out");
         Path stderr = Files.createTempFile("macdisklens-admin-du-", ".err");
         Path status = Files.createTempFile("macdisklens-admin-du-", ".status");
+        Path files = Files.createTempFile("macdisklens-admin-files-", ".out");
         try {
             // The command only starts after authorization, so its first write signals success.
             // The exit code overwrites the marker once du has finished.
+            // The file search shares this command so that the password is only asked for once.
+            String fileSearch = largeFileCommand(root).stream()
+                    .map(this::shellQuote)
+                    .collect(Collectors.joining(" "));
             String shellCommand = "/usr/bin/printf started > " + shellQuote(status.toString())
-                    + "; " + shellQuote(DU)
+                    + "; " + fileSearch + " > " + shellQuote(files.toString()) + " 2> /dev/null & "
+                    + shellQuote(DU)
                     + " -k -x -d " + depth + " " + shellQuote(root.toString())
                     + " > " + shellQuote(stdout.toString())
                     + " 2> " + shellQuote(stderr.toString())
-                    + "; rc=$?; /usr/bin/printf '%s' \"$rc\" > " + shellQuote(status.toString())
+                    + "; rc=$?; wait; /usr/bin/printf '%s' \"$rc\" > " + shellQuote(status.toString())
                     + "; exit 0";
 
             String appleScript = "do shell script \"" + escapeAppleScript(shellCommand)
@@ -136,12 +174,45 @@ public final class DuScanner {
             }
 
             int exitCode = parseExitCode(Files.readString(status, StandardCharsets.UTF_8));
-            return new RawScan(Files.readAllLines(stdout), Files.readAllLines(stderr), exitCode);
+            return new RawScan(Files.readAllLines(stdout), Files.readAllLines(stderr), exitCode,
+                    readLargeFiles(files));
         } finally {
             activeProcess.set(null);
             Files.deleteIfExists(stdout);
             Files.deleteIfExists(stderr);
             Files.deleteIfExists(status);
+            Files.deleteIfExists(files);
+        }
+    }
+
+    private List<String> largeFileCommand(Path root) {
+        return List.of(FIND, "-x", root.toString(), "-type", "f",
+                "-size", "+" + (LARGE_FILE_MIN_BYTES / STAT_BLOCK_BYTES),
+                "-exec", STAT, "-f", "%b %m %N", "{}", "+");
+    }
+
+    private List<LargeFile> readLargeFiles(Path output) throws IOException {
+        try (Stream<String> lines = Files.lines(output)) {
+            return lines.map(this::parseLargeFile)
+                    // Sparse and cloud-only files can be long yet occupy little or no disk space.
+                    .filter(file -> file != null && file.sizeBytes() >= LARGE_FILE_MIN_BYTES)
+                    .sorted(Comparator.comparingLong(LargeFile::sizeBytes).reversed())
+                    .limit(LARGE_FILE_LIMIT)
+                    .toList();
+        }
+    }
+
+    private LargeFile parseLargeFile(String line) {
+        String[] parts = line.split(" ", 3);
+        if (parts.length < 3 || !parts[2].startsWith("/")) {
+            return null;
+        }
+        try {
+            return new LargeFile(Path.of(parts[2]),
+                    Long.parseLong(parts[0]) * STAT_BLOCK_BYTES,
+                    Instant.ofEpochSecond(Long.parseLong(parts[1])));
+        } catch (RuntimeException ignored) {
+            return null;
         }
     }
 
@@ -197,7 +268,8 @@ public final class DuScanner {
         }
 
         rootNode.finishTree();
-        return new ScanResult(root, rootNode, issues, duration, administratorMode, raw.exitCode());
+        return new ScanResult(root, rootNode, issues, duration, administratorMode, raw.exitCode(),
+                raw.largeFiles());
     }
 
     private ScanNode nearestNode(Path path, Path root, Map<Path, ScanNode> nodes) {
@@ -270,7 +342,8 @@ public final class DuScanner {
         }
     }
 
-    private record RawScan(List<String> stdout, List<String> stderr, int exitCode) {
+    private record RawScan(List<String> stdout, List<String> stderr, int exitCode,
+                           List<LargeFile> largeFiles) {
     }
 
     private record ParsedDuLine(long kibibytes, Path path) {

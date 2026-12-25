@@ -1,16 +1,20 @@
 package cz.jirkadolezal.macdisklens;
 
+import cz.jirkadolezal.macdisklens.model.LargeFile;
 import cz.jirkadolezal.macdisklens.model.ScanResult;
 import cz.jirkadolezal.macdisklens.model.FullDiskAccessCheck;
 import cz.jirkadolezal.macdisklens.service.DuScanner;
 import cz.jirkadolezal.macdisklens.service.MacSystemService;
 import cz.jirkadolezal.macdisklens.ui.FolderTableModel;
+import cz.jirkadolezal.macdisklens.ui.LargeFileTableModel;
 import cz.jirkadolezal.macdisklens.ui.TreemapPanel;
 import cz.jirkadolezal.macdisklens.util.ReportExporter;
 
 import java.awt.image.BufferedImage;
+import java.io.RandomAccessFile;
 import java.nio.file.Files;
 import java.nio.file.Path;
+import java.util.List;
 
 public final class SmokeTest {
     private SmokeTest() {
@@ -37,6 +41,18 @@ public final class SmokeTest {
                     video.resolve("clip.mov"),
                     new byte[256 * 1024]
             );
+            // Deeper than the scanned depth, with characters that need quoting.
+            Path deep = Files.createDirectories(
+                    root.resolve("a/b/c/d/e")
+            );
+            Path biggest = deep.resolve("Můj 'velký' film.mov");
+            Path second = video.resolve("second.mov");
+            Files.write(biggest, new byte[24_000_000]);
+            Files.write(second, new byte[12_000_000]);
+            try (var sparse = new RandomAccessFile(
+                    video.resolve("sparse.img").toFile(), "rw")) {
+                sparse.setLength(500_000_000L);
+            }
 
             ScanResult result = new DuScanner().scan(
                     root,
@@ -66,6 +82,25 @@ public final class SmokeTest {
                     "Video directory must be present."
             );
 
+            require(
+                    result.largeFiles().stream()
+                            .map(LargeFile::path)
+                            .toList()
+                            .equals(List.of(biggest, second)),
+                    "Large files must be listed from the biggest, "
+                            + "without small and sparse files: "
+                            + result.largeFiles()
+            );
+
+            LargeFileTableModel largeFileModel =
+                    new LargeFileTableModel();
+            largeFileModel.setFiles(result.largeFiles());
+
+            require(
+                    largeFileModel.getRowCount() == 2,
+                    "Large file table must contain both files."
+            );
+
             FolderTableModel tableModel =
                     new FolderTableModel();
             tableModel.setParentNode(result.root());
@@ -92,6 +127,12 @@ public final class SmokeTest {
             require(
                     Files.size(report) > 0,
                     "CSV report must not be empty."
+            );
+
+            require(
+                    Files.readString(report)
+                            .contains(biggest.toString()),
+                    "CSV report must contain the large files."
             );
 
             if (!System.getProperty("os.name", "")

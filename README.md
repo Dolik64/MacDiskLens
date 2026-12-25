@@ -13,11 +13,13 @@ Projekt je ve verzi **0.1.0** a je záměrně pouze pro čtení. Nic nemaže.
 - volitelnou hloubku zobrazení 1–6;
 - administrátorský scan přes standardní dialog macOS;
 - strom složek, tabulku a plošnou treemap vizualizaci;
+- seznam největších jednotlivých souborů (od 10 MB, nejvýše 500) z celé skenované
+  složky bez ohledu na hloubku, s datem změny a ukázáním ve Finderu;
 - zanoření dvojklikem a otevření položky ve Finderu;
 - seznam `Permission denied`, `Operation not permitted` a ostatních chyb;
 - přehled lokálních Time Machine a APFS snapshotů;
 - porovnání nalezených dat s údajem svazku z `diskutil`;
-- export výsledku a chyb do CSV.
+- export výsledku, chyb a největších souborů do CSV.
 
 ## Proč aplikace může stále ukázat nepřístupná data
 

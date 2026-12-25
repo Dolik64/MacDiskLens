@@ -2,6 +2,7 @@ package cz.jirkadolezal.macdisklens.ui;
 
 import cz.jirkadolezal.macdisklens.model.DiskStats;
 import cz.jirkadolezal.macdisklens.model.FullDiskAccessCheck;
+import cz.jirkadolezal.macdisklens.model.LargeFile;
 import cz.jirkadolezal.macdisklens.model.ScanNode;
 import cz.jirkadolezal.macdisklens.model.ScanResult;
 import cz.jirkadolezal.macdisklens.service.DuScanner;
@@ -45,6 +46,7 @@ import java.awt.GridLayout;
 import java.awt.event.MouseAdapter;
 import java.awt.event.MouseEvent;
 import java.io.File;
+import java.nio.file.Files;
 import java.nio.file.Path;
 import java.time.Duration;
 import java.util.HashMap;
@@ -91,6 +93,14 @@ public final class MainFrame extends JFrame {
     private final TreemapPanel treemap = new TreemapPanel();
     private final JTree tree =
             new JTree(new DefaultMutableTreeNode("Bez výsledků"));
+    private final LargeFileTableModel largeFileModel =
+            new LargeFileTableModel();
+    private final JTable largeFileTable = new JTable(largeFileModel);
+    private final JLabel largeFileInfo = new JLabel(
+            "Po scanu se zde zobrazí největší jednotlivé soubory."
+    );
+    private final JButton largeFileFinderButton =
+            new JButton("Ukázat soubor ve Finderu");
     private final JTextArea permissionArea = textArea();
     private final JTextArea snapshotArea = textArea();
 
@@ -146,6 +156,7 @@ public final class MainFrame extends JFrame {
 
         JTabbedPane tabs = new JTabbedPane();
         tabs.addTab("Přehled disku", buildOverview());
+        tabs.addTab("Největší soubory", buildLargeFiles());
         tabs.addTab(
                 "Oprávnění a snapshoty",
                 buildDiagnostics()
@@ -240,6 +251,36 @@ public final class MainFrame extends JFrame {
         mainSplit.setDividerLocation(300);
 
         panel.add(mainSplit, BorderLayout.CENTER);
+        return panel;
+    }
+
+    private JPanel buildLargeFiles() {
+        JPanel panel = new JPanel(new BorderLayout(8, 8));
+
+        largeFileTable.setFillsViewportHeight(true);
+        largeFileTable.setAutoCreateRowSorter(true);
+        largeFileTable.setRowHeight(25);
+        largeFileTable.getColumnModel()
+                .getColumn(0)
+                .setPreferredWidth(300);
+        largeFileTable.getColumnModel()
+                .getColumn(1)
+                .setCellRenderer(new ByteSizeRenderer());
+        largeFileTable.getColumnModel()
+                .getColumn(3)
+                .setPreferredWidth(600);
+
+        largeFileFinderButton.setEnabled(false);
+
+        JPanel controls = new JPanel(new BorderLayout(8, 0));
+        controls.add(largeFileInfo, BorderLayout.CENTER);
+        controls.add(largeFileFinderButton, BorderLayout.EAST);
+
+        panel.add(controls, BorderLayout.NORTH);
+        panel.add(
+                new JScrollPane(largeFileTable),
+                BorderLayout.CENTER
+        );
         return panel;
     }
 
@@ -366,6 +407,26 @@ public final class MainFrame extends JFrame {
                 }
             }
         });
+
+        largeFileTable.getSelectionModel()
+                .addListSelectionListener(event ->
+                        largeFileFinderButton.setEnabled(
+                                largeFileTable.getSelectedRow() >= 0
+                        )
+                );
+
+        largeFileTable.addMouseListener(new MouseAdapter() {
+            @Override
+            public void mouseClicked(MouseEvent event) {
+                if (event.getClickCount() == 2) {
+                    openLargeFileInFinder();
+                }
+            }
+        });
+
+        largeFileFinderButton.addActionListener(
+                event -> openLargeFileInFinder()
+        );
 
         treemap.setSelectionListener(
                 node -> selectNode(node, true)
@@ -540,6 +601,7 @@ public final class MainFrame extends JFrame {
         );
         permissionArea.setCaretPosition(0);
 
+        showLargeFiles(result);
         updateSummary(result, stats);
 
         String mode = result.administratorMode()
@@ -573,6 +635,35 @@ public final class MainFrame extends JFrame {
         );
 
         updateActionState(true);
+    }
+
+    private void showLargeFiles(ScanResult result) {
+        int count = result.largeFiles().size();
+        String minimum = ByteFormat.human(
+                DuScanner.LARGE_FILE_MIN_BYTES
+        );
+
+        largeFileModel.setFiles(result.largeFiles());
+
+        String info;
+        if (count == 0) {
+            info = "Ve složce nebyl nalezen žádný soubor od "
+                    + minimum + ".";
+        } else {
+            long total = result.largeFiles().stream()
+                    .mapToLong(LargeFile::sizeBytes)
+                    .sum();
+            info = "Zobrazené soubory od " + minimum + ": " + count
+                    + (count == DuScanner.LARGE_FILE_LIMIT
+                    ? " (jen největší)" : "")
+                    + ", dohromady " + ByteFormat.human(total) + ".";
+        }
+
+        largeFileInfo.setText(
+                result.complete()
+                        ? info
+                        : info + " ⚠ Nepřístupné složky mohou chybět."
+        );
     }
 
     private void updateSummary(
@@ -711,6 +802,34 @@ public final class MainFrame extends JFrame {
             systemService.openInFinder(
                     selectedNode.path()
             );
+        } catch (Exception exception) {
+            showError(
+                    "Finder",
+                    exception.getMessage()
+            );
+        }
+    }
+
+    private void openLargeFileInFinder() {
+        int viewRow = largeFileTable.getSelectedRow();
+        if (viewRow < 0) {
+            return;
+        }
+
+        Path path = largeFileModel.fileAt(
+                largeFileTable.convertRowIndexToModel(viewRow)
+        ).path();
+
+        if (Files.notExists(path)) {
+            showError(
+                    "Finder",
+                    "Soubor už na disku není:\n" + path
+            );
+            return;
+        }
+
+        try {
+            systemService.openInFinder(path);
         } catch (Exception exception) {
             showError(
                     "Finder",
